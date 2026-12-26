@@ -4,38 +4,46 @@ const cors = require('cors');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
+
+/* ---------- Middleware ---------- */
 app.use(express.json());
 app.use(cors());
 
+/* ---------- Supabase clients ---------- */
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_ANON_KEY
 );
 
-// 管理员客户端，用于绕过 RLS 写入 profile（仅服务端使用）
+// Admin client: used server-side only to bypass RLS when writing profiles.
+// NEVER expose this key to the frontend.
 const supabaseAdmin = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY,
   { auth: { autoRefreshToken: false, persistSession: false } }
 );
 
-// 健康检查
+/* ---------- Health check ---------- */
 app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'wurkun-backend' });
 });
 
-// ============ 注册 ============
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+/* ---------- Signup ---------- */
 app.post('/api/auth/signup', async (req, res) => {
   try {
-    const { full_name, email, password } = req.body;
+    const { full_name, email, password } = req.body || {};
 
-    // 基础校验
     if (!full_name || !email || !password) {
       return res.status(400).json({
         success: false,
         message: 'Full name, email and password are required.'
       });
     }
+
     if (password.length < 6) {
       return res.status(400).json({
         success: false,
@@ -43,12 +51,12 @@ app.post('/api/auth/signup', async (req, res) => {
       });
     }
 
-    // 1. 在 Supabase Auth 中创建用户
+    // 1. Create the user in Supabase Auth
     const { data: authData, error: authError } = await supabase.auth.signUp({
       email,
       password,
       options: {
-        data: { full_name }  // 存入 raw_user_meta_data
+        data: { full_name }
       }
     });
 
@@ -59,17 +67,19 @@ app.post('/api/auth/signup', async (req, res) => {
       });
     }
 
-    // 2. 如果 trigger 未自动创建 profile，手动补一条（保险）
+    // 2. Ensure a profile row exists (belt-and-braces in case the trigger didn't run)
     if (authData.user) {
       const { error: profileError } = await supabaseAdmin
         .from('profiles')
-        .upsert({
-          id: authData.user.id,
-          full_name,
-          email
-        }, { onConflict: 'id' });
+        .upsert(
+          {
+            id: authData.user.id,
+            full_name,
+            email
+          },
+          { onConflict: 'id' }
+        );
 
-      // profile 写入失败不阻断注册，只记录日志
       if (profileError) {
         console.error('Profile upsert error:', profileError.message);
       }
@@ -83,7 +93,6 @@ app.post('/api/auth/signup', async (req, res) => {
         email: authData.user?.email
       }
     });
-
   } catch (err) {
     console.error('Signup error:', err);
     return res.status(500).json({
@@ -93,10 +102,10 @@ app.post('/api/auth/signup', async (req, res) => {
   }
 });
 
-// ============ 登录 ============
+/* ---------- Login ---------- */
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
     if (!email || !password) {
       return res.status(400).json({
@@ -117,7 +126,7 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // 获取用户 profile（可选，方便前端展示）
+    // Optional: fetch the profile for display
     const { data: profile } = await supabaseAdmin
       .from('profiles')
       .select('full_name, email')
@@ -130,14 +139,16 @@ app.post('/api/auth/login', async (req, res) => {
       user: {
         id: data.user.id,
         email: data.user.email,
-        full_name: profile?.full_name || data.user.user_metadata?.full_name || ''
+        full_name:
+          profile?.full_name ||
+          data.user.user_metadata?.full_name ||
+          ''
       },
       session: {
         access_token: data.session.access_token,
         refresh_token: data.session.refresh_token
       }
     });
-
   } catch (err) {
     console.error('Login error:', err);
     return res.status(500).json({
@@ -147,8 +158,19 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// 启动
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Wurkun backend running on port ${PORT}`);
+/* ---------- 404 fallback ---------- */
+app.use((req, res) => {
+  res.status(404).json({ success: false, message: 'Route not found.' });
 });
+
+/* ---------- Vercel export ---------- */
+// Vercel runs this file as a serverless function; do NOT call app.listen().
+module.exports = app;
+
+// Local development only (ignored on Vercel):
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    console.log(`Wurkun backend running locally on port ${PORT}`);
+  });
+}
